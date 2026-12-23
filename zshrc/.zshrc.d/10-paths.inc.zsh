@@ -8,7 +8,8 @@ fi
 [ -d "${HOMBREW_PREFIX}/bin" ] && export PATH="${HOMBREW_PREFIX}/bin:$PATH"
 
 # Setup local bin
-[ -d "${HOME}/bin" ] && export PATH=${HOME}/bin:$PATH
+[ -d "${HOME}/bin" ] && export PATH="${HOME}/bin:$PATH"
+[ -d "${HOME}/.local/bin" ] && export PATH="${HOME}/.local/bin:$PATH"
 
 # Setup asdf paths
 if [ -n "$(command -v asdf)" ]; then
