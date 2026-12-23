@@ -1,0 +1,11 @@
+# Applied to repos under ~/src/github.com/patsissons/ via includeIf in ~/.gitconfig.
+# Uses a dedicated on-disk key so push and commit signing do not need 1Password.
+[core]
+  sshCommand = ssh -i ~/.ssh/id_ed25519_github_repos -o IdentityAgent=none -o IdentitiesOnly=yes
+
+[user]
+  signingkey = ~/.ssh/id_ed25519_github_repos.pub
+
+[gpg "ssh"]
+  program = ssh-keygen
+  allowedSignersFile = ~/.ssh/allowed_signers_github_repos

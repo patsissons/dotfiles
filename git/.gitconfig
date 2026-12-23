@@ -20,3 +20,7 @@
 
 [commit]
   gpgsign = true
+
+# Must stay last so it overrides the 1Password settings above.
+[includeIf "gitdir:~/src/github.com/patsissons/"]
+  path = ~/.gitconfig-github-repos
