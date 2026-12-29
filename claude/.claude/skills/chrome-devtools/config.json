@@ -1,0 +1,37 @@
+{
+  "modes": {
+    "sandbox-headless": "chrome",
+    "sandbox-headful": "chrome",
+    "profile": "cra"
+  },
+  "browsers": {
+    "chrome": {
+      "name": "Google Chrome",
+      "process": "Google Chrome",
+      "executable": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "dataDir": "~/Library/Application Support/Google/Chrome",
+      "sandbox": true
+    },
+    "cra": {
+      "name": "Cra",
+      "process": "Cra",
+      "executable": "/Applications/Cra.app/Contents/MacOS/Cra",
+      "dataDir": "~/Library/Application Support/Cra/Chromium",
+      "sandbox": false
+    }
+  },
+  "pacing": {
+    "minIntervalSeconds": 3,
+    "maxConcurrentPages": 2
+  },
+  "sites": {
+    "reddit.com": {
+      "mode": "profile",
+      "minIntervalSeconds": 10,
+      "maxConcurrentPages": 1
+    },
+    "vancouverisawesome.com": {
+      "mode": "sandbox-headful"
+    }
+  }
+}

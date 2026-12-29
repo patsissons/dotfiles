@@ -1,0 +1,659 @@
+#!/bin/bash
+# cdt: start and stop chrome-devtools CLI sessions in one of three modes.
+#   sandbox headless (default) | sandbox headful | profile (attach to the running browser, always headful)
+# Tool commands are not wrapped: run `chrome-devtools <tool> ... --sessionId=<id>` with the id that `start` prints.
+set -euo pipefail
+
+SKILL_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+CONFIG="${CDT_CONFIG:-$SKILL_DIR/config.json}"
+export CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1
+export CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS=1
+
+# Session ids must be hex digits and dashes (CLI rule).
+SID_SANDBOX_HEADLESS="c0de-5b01"
+SID_SANDBOX_HEADFUL="c0de-5b02"
+SID_PROFILE="c0de-9f01"
+MIN_CHROMIUM=144
+IDLE_TIMEOUT="30m"
+PROFILE_IDLE_TIMEOUT="4h"
+
+die() { echo "cdt: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed${2:+ ($2)}"; }
+cfg() { jq -er "$1" "$CONFIG" 2>/dev/null; }
+expand() { printf '%s' "${1/#\~/$HOME}"; }
+
+browser_field() { # <browser> <field>
+  cfg ".browsers[\"$1\"].$2" || die "browser '$1' has no '$2' in $CONFIG (known: $(jq -r '.browsers|keys|join(", ")' "$CONFIG"))"
+}
+browser_version() { # <browser> -> Chromium version, from the data dir or the binary
+  local dir; dir="$(expand "$(browser_field "$1" dataDir)")"
+  if [ -f "$dir/Last Version" ]; then cat "$dir/Last Version"; else echo "unknown"; fi
+}
+is_running() { pgrep -x "$(browser_field "$1" process)" >/dev/null 2>&1; }
+daemon_running() { chrome-devtools status --sessionId="$1" 2>/dev/null | grep -q "daemon is running"; }
+
+usage() {
+  cat <<EOF
+Usage: cdt <command> [options]
+
+  start [--headful] [--profile [NAME]] [--browser B] [--session ID | --new] [--restart]
+        Start (or reuse) a session and print its id.
+          (no flags)   sandbox headless: temporary profile, no window
+          --headful    sandbox headful:  temporary profile, visible window
+          --profile    profile:          attach to the running browser with its real logins (always headful)
+        --new picks a fresh session id so this run gets a browser of its own.
+        --restart replaces a session that is already running (its pages are lost).
+  open URL [--headless | --headful | --profile] [--session ID] [--no-wait-human] [--timeout SECONDS]
+        The usual way to load a page. Starts or reuses the right session, opens URL in a new page and prints
+        session=<id> page=<n>. With no mode flag, the site's override in config.json "sites" picks the mode
+        (otherwise sandbox headless). Paces the load (see pace). Gets past verification pages with as little help
+        as possible: waits 30 s, retries in a visible window (and remembers that as the site's mode), and only then
+        notifies the user and waits (default 300 s) for them to complete the check. Exit 3 if still blocked.
+  pace URL
+        Wait until the site's minimum interval since the last paced load of that site has passed, then return.
+        Put it in front of every load that doesn't go through open:
+          cdt pace URL && chrome-devtools navigate_page N --url URL --sessionId=ID
+  sites                          List the pacing defaults and every site override.
+  site URL|DOMAIN                Show the mode and pacing that apply to a URL.
+  site set DOMAIN [--mode sandbox-headless|sandbox-headful|profile|default] [--interval SECONDS|default]
+                  [--pages N|default]
+                                 Add or change a site override. A domain covers its subdomains.
+  site rm DOMAIN                 Remove a site override.
+  wait-human --session ID --page N [--timeout SECONDS]
+        Bring the page forward, notify the user, and wait until a verification page clears.
+  stop  [--session ID | --all]   Stop a session. Sandbox browsers close; profile mode only detaches.
+  status                         Show which sessions are running.
+  browsers                       Show configured browsers and the mode bindings.
+  profiles [--browser B]         List the profiles of a browser.
+  doctor [--live] [--headful] [--profile]
+        Check the setup. Without flags it only reads state and starts nothing.
+          --live      also run a sandbox headless smoke test (launch, script, screenshot)
+          --headful   also run the sandbox headful smoke test (a window appears briefly)
+          --profile   also attach to the profile browser (the user must click Allow)
+        Each problem names a playbook (P1, P2, ...) in SETUP.md.
+  probe B [--headful] [--save]   Test whether browser B can be launched as a sandbox by the DevTools CLI.
+                                 --save records the result as that browser's "sandbox" value in config.json.
+  bind MODE B                    Bind sandbox-headless, sandbox-headful or profile to browser B.
+
+Then drive the page with:  chrome-devtools <tool> ... --sessionId=<id>
+EOF
+}
+
+cmd_browsers() {
+  echo "Mode bindings:"
+  jq -r '.modes | to_entries[] | "  \(.key) -> \(.value)"' "$CONFIG"
+  echo "Browsers:"
+  local b
+  for b in $(jq -r '.browsers | keys[]' "$CONFIG"); do
+    local exe dir run="not running"
+    exe="$(browser_field "$b" executable)"; dir="$(expand "$(browser_field "$b" dataDir)")"
+    is_running "$b" && run="running"
+    [ -x "$exe" ] || run="NOT INSTALLED"
+    echo "  $b: $(browser_field "$b" name), Chromium $(browser_version "$b"), $run, sandbox launch: $(cfg ".browsers[\"$b\"].sandbox")"
+    echo "      $exe"
+    echo "      $dir"
+  done
+}
+
+cmd_profiles() {
+  local b=""
+  while [ $# -gt 0 ]; do case "$1" in --browser) b="${2:-}"; shift 2;; *) die "profiles: unknown option $1";; esac; done
+  [ -n "$b" ] || b="$(cfg '.modes.profile')"
+  local state; state="$(expand "$(browser_field "$b" dataDir)")/Local State"
+  [ -f "$state" ] || die "no Local State for '$b' at $state"
+  echo "Profiles of $b (last used: $(jq -r '.profile.last_used // "Default"' "$state")):"
+  jq -r '.profile.info_cache // {} | to_entries[] | "  \(.key)  (\(.value.name))"' "$state"
+}
+
+profile_preflight() { # <browser> <profile-name-or-empty>
+  local b="$1" want="$2" name dir ver major port
+  name="$(browser_field "$b" name)"; dir="$(expand "$(browser_field "$b" dataDir)")"
+  is_running "$b" || die "$name is not running. Open it, then run this again. Profile mode attaches to the running browser."
+  ver="$(browser_version "$b")"; major="${ver%%.*}"
+  if [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -lt "$MIN_CHROMIUM" ]; then
+    die "$name is on Chromium $ver; attaching needs $MIN_CHROMIUM or newer."
+  fi
+  if [ -n "$want" ]; then
+    jq -e --arg p "$want" '.profile.info_cache // {} | to_entries | any(.key == $p or .value.name == $p)' "$dir/Local State" >/dev/null 2>&1 \
+      || die "$name has no profile '$want'. Run: cdt profiles --browser $b"
+  fi
+  port="$(sed -n 1p "$dir/DevToolsActivePort" 2>/dev/null || true)"
+  if [ -z "$port" ] || ! nc -z 127.0.0.1 "$port" >/dev/null 2>&1; then
+    die "remote debugging is off in $name. In $name, open chrome://inspect/#remote-debugging, turn it on, then run this again."
+  fi
+}
+
+cmd_start() {
+  local headful=0 headless=0 profile=0 profile_name="" browser="" sid="" new=0 restart=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --headful) headful=1; shift;;
+      --headless) headless=1; shift;;
+      --profile) profile=1; shift
+        if [ $# -gt 0 ] && [[ "$1" != --* ]]; then profile_name="$1"; shift; fi;;
+      --browser) browser="${2:-}"; [ -n "$browser" ] || die "--browser needs a name"; shift 2;;
+      --session) sid="${2:-}"; [ -n "$sid" ] || die "--session needs an id"; shift 2;;
+      --new) new=1; shift;;
+      --restart) restart=1; shift;;
+      -h|--help) usage; exit 0;;
+      *) die "start: unknown option $1";;
+    esac
+  done
+  [ $headful -eq 1 ] && [ $headless -eq 1 ] && die "pick one of --headful and --headless"
+  if [ $profile -eq 1 ] && [ $headless -eq 1 ]; then
+    die "headless only supports sandbox. Profile mode attaches to the running browser, so it is always headful. Use 'cdt start' (sandbox headless) or 'cdt start --profile'."
+  fi
+
+  local mode default_sid
+  if [ $profile -eq 1 ]; then mode="profile"; default_sid="$SID_PROFILE"
+  elif [ $headful -eq 1 ]; then mode="sandbox-headful"; default_sid="$SID_SANDBOX_HEADFUL"
+  else mode="sandbox-headless"; default_sid="$SID_SANDBOX_HEADLESS"; fi
+  [ -n "$browser" ] || browser="$(cfg ".modes[\"$mode\"]")" || die "no browser bound to $mode in $CONFIG"
+  if [ $new -eq 1 ]; then
+    [ $profile -eq 1 ] && die "--new does not apply to profile mode: there is one running browser to attach to"
+    sid="$(new_sid)"
+  fi
+  [ -n "$sid" ] || sid="$default_sid"
+  [[ "$sid" =~ ^[0-9a-fA-F-]+$ ]] || die "session id '$sid' must be hex digits and dashes"
+
+  local exe name; exe="$(browser_field "$browser" executable)"; name="$(browser_field "$browser" name)"
+  [ -x "$exe" ] || die "$name is not installed at $exe"
+
+  if daemon_running "$sid" && [ $restart -eq 0 ]; then
+    echo "session=$sid mode=$mode browser=$browser (already running, reused; pass --restart to replace it)"
+    return 0
+  fi
+
+  # A profile session stays attached longer, so the browser's Allow prompt is needed once, not once per task.
+  local idle="$IDLE_TIMEOUT"; [ "$mode" = "profile" ] && idle="$PROFILE_IDLE_TIMEOUT"
+  local args=(--sessionId="$sid" --idleTimeout="$idle")
+  if [ "$mode" = "profile" ]; then
+    profile_preflight "$browser" "$profile_name"
+    args+=(--autoConnect --userDataDir="$(expand "$(browser_field "$browser" dataDir)")")
+  else
+    [ "$(cfg ".browsers[\"$browser\"].sandbox")" = "true" ] \
+      || die "$name cannot be launched as a sandbox by the DevTools CLI (see SKILL.md, 'Why Cra is profile-only'). Use --browser chrome."
+    args+=(--isolated --executablePath="$exe")
+    if [ "$mode" = "sandbox-headful" ]; then args+=(--headless=false); else args+=(--headless); fi
+  fi
+
+  chrome-devtools start "${args[@]}" >/dev/null 2>&1 || die "chrome-devtools start failed for session $sid"
+  daemon_running "$sid" || die "the daemon for session $sid did not come up"
+
+  if [ "$mode" = "profile" ]; then
+    echo "Waiting for you to click Allow in $name (up to 90 s)..." >&2
+    local out
+    if ! out="$(chrome-devtools list_pages --sessionId="$sid" --rpc-timeout 90s 2>&1)"; then
+      chrome-devtools stop --sessionId="$sid" >/dev/null 2>&1 || true
+      die "could not attach to $name: $(echo "$out" | head -2 | tr '\n' ' ')"
+    fi
+    echo "session=$sid mode=$mode browser=$browser attached, $(echo "$out" | grep -cE '^[0-9]+: ') open pages"
+    [ -n "$profile_name" ] && echo "note: an attached session sees the pages of every open profile; '$profile_name' was only checked to exist."
+  else
+    echo "session=$sid mode=$mode browser=$browser"
+  fi
+  echo "next: chrome-devtools new_page <url> --sessionId=$sid"
+}
+
+cmd_stop() {
+  local sid="" all=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session) sid="${2:-}"; shift 2;;
+      --all) all=1; shift;;
+      *) die "stop: unknown option $1";;
+    esac
+  done
+  local ids=()
+  if [ $all -eq 1 ]; then ids=("$SID_SANDBOX_HEADLESS" "$SID_SANDBOX_HEADFUL" "$SID_PROFILE")
+  elif [ -n "$sid" ]; then ids=("$sid")
+  else die "stop needs --session ID or --all"; fi
+  local id
+  for id in "${ids[@]}"; do
+    if daemon_running "$id"; then chrome-devtools stop --sessionId="$id" >/dev/null 2>&1 || true; echo "stopped $id"
+    else echo "$id was not running"; fi
+  done
+}
+
+cmd_status() {
+  local pair id label
+  for pair in "$SID_SANDBOX_HEADLESS:sandbox-headless" "$SID_SANDBOX_HEADFUL:sandbox-headful" "$SID_PROFILE:profile"; do
+    id="${pair%%:*}"; label="${pair#*:}"
+    if daemon_running "$id"; then echo "$label ($id): running"; else echo "$label ($id): stopped"; fi
+  done
+  local extra
+  extra="$(pgrep -fl 'chrome-devtools-mcp/.*/daemon.js' 2>/dev/null | grep -c . || true)"
+  echo "daemons on this machine: $extra (sessions started with --new or --session are not listed by name)"
+}
+
+new_sid() { od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | sed 's/..../&-/'; }
+remote_debugging_on() { # <browser>
+  local port; port="$(sed -n 1p "$(expand "$(browser_field "$1" dataDir)")/DevToolsActivePort" 2>/dev/null || true)"
+  [ -n "$port" ] && nc -z 127.0.0.1 "$port" >/dev/null 2>&1
+}
+
+OKS=0; WARNS=0; FAILS=0
+ok()   { echo "  ok    $1"; OKS=$((OKS+1)); }
+warn() { echo "  warn  $1"; echo "        -> $2"; WARNS=$((WARNS+1)); }
+bad()  { echo "  FAIL  $1"; echo "        -> $2"; FAILS=$((FAILS+1)); }
+
+# Launch <browser> as a sandbox through the CLI and exercise it. Reports with ok/bad; returns 1 on any failure.
+smoke() { # <browser> <headless|headful>
+  local b="$1" kind="$2" exe sid shot out pid rc=0
+  exe="$(browser_field "$b" executable)"; sid="$(new_sid)"; shot="${TMPDIR:-/tmp}/cdt-smoke-$sid.png"
+  local args=(--sessionId="$sid" --isolated --executablePath="$exe" --idleTimeout=5m)
+  if [ "$kind" = "headful" ]; then args+=(--headless=false); else args+=(--headless); fi
+  if ! chrome-devtools start "${args[@]}" >/dev/null 2>&1; then
+    bad "$b sandbox $kind: the DevTools daemon did not start" "SETUP.md P1"; return 1
+  fi
+  if out="$(chrome-devtools new_page 'data:text/html,<title>cdt-smoke</title><h1>ok</h1>' --sessionId="$sid" --rpc-timeout 45s 2>&1)" \
+     && pid="$(echo "$out" | grep -E '^[0-9]+: .*\[selected\]' | head -1 | cut -d: -f1)" && [ -n "$pid" ]; then
+    ok "$b sandbox $kind: launched and opened a page"
+    if chrome-devtools evaluate_script '() => document.title' --pageId "$pid" --sessionId="$sid" --rpc-timeout 30s 2>&1 | grep -q 'cdt-smoke'; then
+      ok "$b sandbox $kind: script ran"
+    else bad "$b sandbox $kind: script did not return the page title" "SETUP.md P8"; rc=1; fi
+    if chrome-devtools take_screenshot "$pid" --filePath "$shot" --sessionId="$sid" --rpc-timeout 30s >/dev/null 2>&1 && [ -s "$shot" ]; then
+      ok "$b sandbox $kind: screenshot saved"
+    else bad "$b sandbox $kind: screenshot failed or timed out after 30 s" "SETUP.md P8"; rc=1; fi
+  else
+    bad "$b sandbox $kind: browser did not launch ($(echo "$out" | head -1 | cut -c1-90))" "SETUP.md P8"; rc=1
+  fi
+  chrome-devtools stop --sessionId="$sid" >/dev/null 2>&1 || true
+  rm -f "$shot"
+  return $rc
+}
+
+cmd_probe() {
+  local b="" headful=0 save=0
+  while [ $# -gt 0 ]; do
+    case "$1" in --headful) headful=1; shift;; --save) save=1; shift;; --*) die "probe: unknown option $1";; *) b="$1"; shift;; esac
+  done
+  [ -n "$b" ] || die "probe needs a browser name (see: cdt browsers)"
+  browser_field "$b" executable >/dev/null
+  echo "Probing $b as a sandbox browser"
+  local result=true
+  smoke "$b" headless || result=false
+  if [ $headful -eq 1 ]; then smoke "$b" headful || result=false; fi
+  if [ "$result" = true ]; then echo "$b can be used for sandbox modes (\"sandbox\": true)."
+  else echo "$b cannot be used for sandbox modes (\"sandbox\": false). It may still work for profile mode."; fi
+  if [ $save -eq 1 ]; then
+    local tmp; tmp="$(mktemp)"
+    jq --arg b "$b" --argjson v "$result" '.browsers[$b].sandbox = $v' "$CONFIG" > "$tmp" && mv "$tmp" "$CONFIG"
+    echo "saved to $CONFIG"
+  fi
+  [ "$result" = true ]
+}
+
+cmd_bind() {
+  local mode="${1:-}" b="${2:-}"
+  case "$mode" in sandbox-headless|sandbox-headful|profile) ;; *) die "bind: mode must be sandbox-headless, sandbox-headful or profile";; esac
+  [ -n "$b" ] || die "bind needs a browser name (see: cdt browsers)"
+  browser_field "$b" executable >/dev/null
+  if [ "$mode" != "profile" ] && [ "$(cfg ".browsers[\"$b\"].sandbox")" != "true" ]; then
+    die "$b is not marked as sandbox-capable. Run 'cdt probe $b --save' first; if the probe fails it can't be bound to $mode."
+  fi
+  local tmp; tmp="$(mktemp)"
+  jq --arg m "$mode" --arg b "$b" '.modes[$m] = $b' "$CONFIG" > "$tmp" && mv "$tmp" "$CONFIG"
+  echo "$mode -> $b"
+  [ "$mode" = "profile" ] && echo "Run 'cdt doctor --profile' to confirm attaching works." || true
+}
+
+cmd_doctor() {
+  local live=0 headful=0 profile=0
+  while [ $# -gt 0 ]; do
+    case "$1" in --live) live=1; shift;; --headful) headful=1; shift;; --profile) profile=1; shift;; *) die "doctor: unknown option $1";; esac
+  done
+
+  echo "Tools"
+  if command -v node >/dev/null 2>&1; then ok "node $(node -v)"; else bad "node is not installed" "SETUP.md P1"; fi
+  ok "chrome-devtools $(chrome-devtools --version 2>/dev/null | tail -1) at $(command -v chrome-devtools)"
+
+  echo "Config ($CONFIG)"
+  if ! jq -e . "$CONFIG" >/dev/null 2>&1; then
+    bad "config.json is not valid JSON" "SETUP.md P2"
+    echo; echo "1 problem. Fix the config first; the other checks depend on it."; return 1
+  fi
+  local mode b pb=""
+  for mode in sandbox-headless sandbox-headful profile; do
+    b="$(jq -r --arg m "$mode" '.modes[$m] // empty' "$CONFIG")"
+    if [ -z "$b" ]; then bad "$mode has no browser bound" "SETUP.md P2"; continue; fi
+    if ! jq -e --arg b "$b" '.browsers[$b]' "$CONFIG" >/dev/null 2>&1; then
+      bad "$mode is bound to '$b', which is not defined under browsers" "SETUP.md P2"; continue
+    fi
+    if [ "$mode" != "profile" ] && [ "$(cfg ".browsers[\"$b\"].sandbox")" != "true" ]; then
+      bad "$mode is bound to $b, which is not sandbox-capable" "SETUP.md P4"
+    else ok "$mode -> $b"; fi
+    [ "$mode" = "profile" ] && pb="$b"
+  done
+
+  local badsites
+  if ! jq -e '(.pacing // {}) | type == "object" and all(.[]; type == "number" and . >= 0 and . == floor)' "$CONFIG" >/dev/null 2>&1; then
+    bad "\"pacing\" must hold whole numbers (minIntervalSeconds, maxConcurrentPages)" "SETUP.md P2"
+  elif ! jq -e '(.sites // {}) | type == "object"' "$CONFIG" >/dev/null 2>&1; then
+    bad "\"sites\" must be an object of domain -> settings" "SETUP.md P2"
+  else
+    badsites="$(jq -r '(.sites // {}) | to_entries[] | select(
+        (.value | type != "object")
+        or ((.value.mode // "profile") | IN("sandbox-headless", "sandbox-headful", "profile") | not)
+        or ((.value.minIntervalSeconds // 0) | (type != "number" or . < 0 or . != floor))
+        or ((.value.maxConcurrentPages // 1) | (type != "number" or . < 1 or . != floor))
+        or (.key | test("^[a-z0-9.-]+$") | not)) | .key' "$CONFIG" 2>/dev/null | tr '\n' ' ')"
+    if [ -n "$badsites" ]; then bad "site override(s) with a bad domain, mode or number: $badsites" "SETUP.md P2"
+    else ok "pacing: $(site_number - minIntervalSeconds "$DEFAULT_INTERVAL") s between loads, $(site_number - maxConcurrentPages "$DEFAULT_MAX_PAGES") page(s) per site; $(jq -r '(.sites // {}) | length' "$CONFIG") site override(s)"; fi
+  fi
+
+  echo "Browsers"
+  local exe dir bound
+  for b in $(jq -r '.browsers | keys[]' "$CONFIG"); do
+    exe="$(jq -r --arg b "$b" '.browsers[$b].executable // ""' "$CONFIG")"
+    dir="$(expand "$(jq -r --arg b "$b" '.browsers[$b].dataDir // ""' "$CONFIG")")"
+    bound="$(jq -r --arg b "$b" '[.modes | to_entries[] | select(.value == $b) | .key] | join(", ")' "$CONFIG")"
+    if [ -x "$exe" ]; then ok "$b: executable found${bound:+ (used for $bound)}"
+    elif [ -n "$bound" ]; then bad "$b: no executable at '$exe' (used for $bound)" "SETUP.md P3"
+    else warn "$b: no executable at '$exe' (not bound to any mode)" "SETUP.md P3"; fi
+    if [ -f "$dir/Local State" ]; then ok "$b: data folder found, Chromium $(browser_version "$b")"
+    elif [ "$b" = "$pb" ]; then bad "$b: no browser data at '$dir' (needed for profile mode)" "SETUP.md P3"
+    else warn "$b: no browser data at '$dir' (only matters for profile mode)" "SETUP.md P3"; fi
+    if [ -z "$(jq -r --arg b "$b" '.browsers[$b].process // ""' "$CONFIG")" ]; then
+      bad "$b: no \"process\" name in config.json" "SETUP.md P3"
+    fi
+  done
+
+  if [ -n "$pb" ] && [ -x "$(jq -r --arg b "$pb" '.browsers[$b].executable // ""' "$CONFIG")" ]; then
+    echo "Profile mode ($pb)"
+    local ver major
+    ver="$(browser_version "$pb")"; major="${ver%%.*}"
+    if [[ "$major" =~ ^[0-9]+$ ]]; then
+      if [ "$major" -ge "$MIN_CHROMIUM" ]; then ok "Chromium $ver supports attaching ($MIN_CHROMIUM or newer)"
+      else bad "Chromium $ver is too old to attach to; needs $MIN_CHROMIUM or newer" "SETUP.md P5"; fi
+    else warn "could not read the Chromium version" "SETUP.md P5"; fi
+    if is_running "$pb"; then ok "$pb is running"
+    else warn "$pb is not running; profile mode needs it open" "SETUP.md P6"; fi
+    if remote_debugging_on "$pb"; then ok "remote debugging is on"
+    elif is_running "$pb"; then warn "remote debugging is off; profile mode needs it" "SETUP.md P7"
+    else warn "remote debugging can't be checked while $pb is closed" "SETUP.md P6"; fi
+  fi
+
+  echo "Sessions"
+  local pair id label n
+  for pair in "$SID_SANDBOX_HEADLESS:sandbox-headless" "$SID_SANDBOX_HEADFUL:sandbox-headful" "$SID_PROFILE:profile"; do
+    id="${pair%%:*}"; label="${pair#*:}"
+    if daemon_running "$id"; then echo "  info  $label ($id) is running"; fi
+  done
+  n="$(pgrep -f 'chrome-devtools-mcp/.*/daemon.js' 2>/dev/null | grep -c . || true)"
+  echo "  info  $n DevTools daemon(s) running on this machine (leftovers: SETUP.md P9)"
+
+  if [ $live -eq 1 ] || [ $headful -eq 1 ] || [ $profile -eq 1 ]; then echo "Live tests"; fi
+  if [ $live -eq 1 ]; then
+    b="$(jq -r '.modes["sandbox-headless"] // empty' "$CONFIG")"
+    [ -n "$b" ] && { smoke "$b" headless || true; }
+  fi
+  if [ $headful -eq 1 ]; then
+    b="$(jq -r '.modes["sandbox-headful"] // empty' "$CONFIG")"
+    [ -n "$b" ] && { smoke "$b" headful || true; }
+  fi
+  if [ $profile -eq 1 ] && [ -n "$pb" ]; then
+    if ! is_running "$pb" || ! remote_debugging_on "$pb"; then
+      bad "$pb profile: can't attach until it is running with remote debugging on" "SETUP.md P6, P7"
+    else
+      local sid out; sid="$(new_sid)"
+      echo "  ...   click Allow in $pb (waiting up to 90 s)"
+      chrome-devtools start --sessionId="$sid" --idleTimeout=5m --autoConnect \
+        --userDataDir="$(expand "$(browser_field "$pb" dataDir)")" >/dev/null 2>&1 || true
+      if out="$(chrome-devtools list_pages --sessionId="$sid" --rpc-timeout 90s 2>&1)"; then
+        ok "$pb profile: attached, $(echo "$out" | grep -cE '^[0-9]+: ') open pages (nothing was opened or changed)"
+      else bad "$pb profile: could not attach ($(echo "$out" | head -1 | cut -c1-80))" "SETUP.md P10"; fi
+      chrome-devtools stop --sessionId="$sid" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  echo
+  if [ $FAILS -gt 0 ]; then echo "$FAILS problem(s), $WARNS warning(s), $OKS ok. Playbooks: $SKILL_DIR/SETUP.md"; return 1; fi
+  if [ $WARNS -gt 0 ]; then echo "No problems, $WARNS warning(s), $OKS ok. Warnings only matter for the mode they name."; return 0; fi
+  echo "All $OKS checks passed."
+}
+
+# --- verification checks -------------------------------------------------------------------------------------------
+# Reports whether the page is a bot-verification interstitial. It only reads the page; it never interacts with it.
+DETECT_JS='() => { const t = document.title || ""; const b = (document.body && document.body.innerText) || ""; const re = /just a moment|attention required|verify you are human|verifying you are human|security verification|checking your browser|are you a robot|unusual traffic|press and hold|access denied/i; const widget = !!document.querySelector("#challenge-form, #challenge-stage, .cf-turnstile, iframe[src*=\"challenges.cloudflare.com\"], iframe[src*=\"hcaptcha.com\"], iframe[src*=\"recaptcha\"]"); return { title: t.slice(0, 90), challenge: re.test(t) || (b.length < 1500 && (re.test(b) || widget)) }; }'
+
+PAGE_TITLE=""
+page_challenged() { # <sid> <pageId> -> 0 if a verification page is showing, 1 if clear, 2 if the page can't be read
+  local out
+  out="$(chrome-devtools evaluate_script "$DETECT_JS" --pageId "$2" --sessionId="$1" --rpc-timeout 30s --output-format json 2>/dev/null \
+        | jq -r '.message' 2>/dev/null | sed -n '/^```json/,/^```$/p' | sed '1d;$d')" || return 2
+  [ -n "$out" ] || return 2
+  PAGE_TITLE="$(echo "$out" | jq -r '.title' 2>/dev/null)"
+  [ "$(echo "$out" | jq -r '.challenge' 2>/dev/null)" = "true" ]
+}
+wait_clear() { # <sid> <pageId> <seconds> -> 0 once the page is clear
+  local waited=0 rc
+  while :; do
+    rc=0; page_challenged "$1" "$2" || rc=$?
+    [ $rc -eq 1 ] && return 0
+    [ $waited -ge "$3" ] && return 1
+    sleep 5; waited=$((waited+5))
+  done
+}
+url_host() { echo "$1" | sed -E 's#^[a-zA-Z]+://##; s#[/:?].*$##; s#^www\.##' | tr '[:upper:]' '[:lower:]'; }
+
+# --- site overrides and pacing ---------------------------------------------------------------------------------------
+# config.json: "pacing" holds the defaults, "sites" maps a domain (subdomains included) to
+# { "mode", "minIntervalSeconds", "maxConcurrentPages" }, each optional. The most specific domain wins.
+DEFAULT_INTERVAL=3
+DEFAULT_MAX_PAGES=2
+PACE_DIR="${TMPDIR:-/tmp}/cdt-pace"
+SITE_MATCH='(.sites // {}) | to_entries | map(select(.key as $d | $h == $d or ($h | endswith("." + $d)))) | sort_by(.key | length) | last'
+site_key() { # <host> -> the matching site domain, or the host itself
+  jq -r --arg h "$1" "($SITE_MATCH | .key?) // \$h" "$CONFIG" 2>/dev/null || echo "$1"
+}
+site_mode() { # <host> -> the site's mode override, or nothing
+  jq -r --arg h "$1" "($SITE_MATCH | .value.mode?) // \"\"" "$CONFIG" 2>/dev/null || true
+}
+site_number() { # <host> <field> <fallback> -> site value, else the pacing default, else the fallback
+  local v
+  v="$(jq -r --arg h "$1" --arg f "$2" "($SITE_MATCH | .value[\$f]?) // .pacing[\$f]? // \"\"" "$CONFIG" 2>/dev/null || true)"
+  if [[ "$v" =~ ^[0-9]+$ ]]; then echo "$v"; else echo "$3"; fi
+}
+host_in_site() { [ "$1" = "$2" ] || [[ "$1" == *".$2" ]]; } # <host> <site domain>
+PACED=0
+pace_wait() { # <host>: sleep until the site's minimum interval since its last paced load has passed
+  local key interval file now last wait
+  key="$(site_key "$1")"; interval="$(site_number "$1" minIntervalSeconds "$DEFAULT_INTERVAL")"
+  mkdir -p "$PACE_DIR"; file="$PACE_DIR/$(printf '%s' "$key" | tr -c 'a-zA-Z0-9.-' '_')"
+  now="$(date +%s)"; last="$(cat "$file" 2>/dev/null || true)"; [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  wait=$(( last + interval - now )); [ "$wait" -lt 0 ] && wait=0
+  echo $(( now + wait )) > "$file"   # reserve the slot before sleeping, so parallel callers queue up
+  [ "$wait" -gt 0 ] && sleep "$wait"
+  PACED="$wait"
+}
+pages_on_site() { # <sid> <site domain> -> how many open pages of the session are on that site
+  local n=0 line u
+  while IFS= read -r line; do
+    u="$(echo "$line" | sed -E 's/ \[selected\]$//; s/^[0-9]+: //; s/^.*\(([^()]*)\)$/\1/')"   # "N: Title (url) [selected]"
+    host_in_site "$(url_host "$u")" "$2" && n=$((n+1))
+  done < <(chrome-devtools list_pages --sessionId="$1" --rpc-timeout 30s 2>/dev/null | grep -E '^[0-9]+: ' || true)
+  echo "$n"
+}
+jq_save() { local tmp; tmp="$(mktemp)"; jq "$@" "$CONFIG" > "$tmp" && mv "$tmp" "$CONFIG"; }
+
+cmd_pace() {
+  [ -n "${1:-}" ] || die "pace needs a URL"
+  local host; host="$(url_host "$1")"
+  pace_wait "$host"
+  echo "paced: $(site_key "$host") waited ${PACED}s (minimum interval $(site_number "$host" minIntervalSeconds "$DEFAULT_INTERVAL")s)"
+}
+
+site_show() { # <url or domain>
+  local host key mode; host="$(url_host "$1")"; key="$(site_key "$host")"; mode="$(site_mode "$host")"
+  local rule="none (defaults)"
+  jq -e --arg k "$key" '(.sites // {}) | has($k)' "$CONFIG" >/dev/null 2>&1 && rule="$key"
+  echo "host=$host rule=$rule mode=${mode:-sandbox-headless} minIntervalSeconds=$(site_number "$host" minIntervalSeconds "$DEFAULT_INTERVAL") maxConcurrentPages=$(site_number "$host" maxConcurrentPages "$DEFAULT_MAX_PAGES")"
+}
+cmd_sites() {
+  echo "Defaults: mode=sandbox-headless minIntervalSeconds=$(site_number - minIntervalSeconds "$DEFAULT_INTERVAL") maxConcurrentPages=$(site_number - maxConcurrentPages "$DEFAULT_MAX_PAGES")"
+  echo "Site overrides:"
+  local d
+  for d in $(jq -r '(.sites // {}) | keys[]' "$CONFIG"); do echo "  $(site_show "$d")"; done
+}
+cmd_site() {
+  case "${1:-}" in
+    "") die "site needs a URL or domain, or: site set DOMAIN ..., site rm DOMAIN";;
+    set)
+      shift; local d="" mode="" interval="" pages=""
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --mode) mode="${2:-}"; shift 2;; --interval) interval="${2:-}"; shift 2;; --pages) pages="${2:-}"; shift 2;;
+          --*) die "site set: unknown option $1";; *) d="$(url_host "$1")"; shift;;
+        esac
+      done
+      [ -n "$d" ] || die "site set needs a domain"
+      [ -n "$mode$interval$pages" ] || die "site set needs at least one of --mode, --interval, --pages"
+      case "$mode" in
+        ""|default|sandbox-headless|sandbox-headful|profile) ;;
+        headless) mode="sandbox-headless";; headful) mode="sandbox-headful";;
+        *) die "site set: mode must be sandbox-headless, sandbox-headful, profile or default";;
+      esac
+      [ -z "$interval" ] || [ "$interval" = default ] || [[ "$interval" =~ ^[0-9]+$ ]] || die "site set: --interval takes whole seconds or 'default'"
+      [ -z "$pages" ] || [ "$pages" = default ] || [[ "$pages" =~ ^[1-9][0-9]*$ ]] || die "site set: --pages takes a number from 1 up, or 'default'"
+      jq_save --arg d "$d" --arg m "$mode" --arg i "$interval" --arg p "$pages" '
+        .sites[$d] = ((.sites[$d] // {})
+          | if $m == "" then . elif $m == "default" then del(.mode) else .mode = $m end
+          | if $i == "" then . elif $i == "default" then del(.minIntervalSeconds) else .minIntervalSeconds = ($i | tonumber) end
+          | if $p == "" then . elif $p == "default" then del(.maxConcurrentPages) else .maxConcurrentPages = ($p | tonumber) end)'
+      site_show "$d";;
+    rm)
+      local d; d="$(url_host "${2:-}")"; [ -n "$d" ] || die "site rm needs a domain"
+      jq -e --arg d "$d" '(.sites // {}) | has($d)' "$CONFIG" >/dev/null 2>&1 || die "no site override for $d (see: cdt sites)"
+      jq_save --arg d "$d" 'del(.sites[$d])'; echo "removed $d";;
+    *) site_show "$1";;
+  esac
+}
+open_page() { # <sid> <url> -> page id on stdout
+  chrome-devtools new_page "$2" --sessionId="$1" --rpc-timeout 90s 2>/dev/null | grep -E '^[0-9]+: .*\[selected\]' | head -1 | cut -d: -f1
+}
+notify() { # <title> <message>
+  osascript -e "display notification \"$2\" with title \"$1\" sound name \"Glass\"" >/dev/null 2>&1 || true
+}
+session_of() { echo "$1" | sed -n 's/^session=\([^ ]*\).*/\1/p' | head -1; }
+
+wait_human() { # <sid> <pageId> <seconds> <host>
+  chrome-devtools select_page "$2" --bringToFront --sessionId="$1" --rpc-timeout 30s >/dev/null 2>&1 || true
+  notify "Browser needs you" "Complete the verification check on $4. The task continues by itself afterwards."
+  echo "waiting up to $3 s for the user to complete the verification check on $4 ..." >&2
+  wait_clear "$1" "$2" "$3"
+}
+
+cmd_wait_human() {
+  local sid="" pid="" timeout=300
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --session) sid="${2:-}"; shift 2;; --page) pid="${2:-}"; shift 2;; --timeout) timeout="${2:-}"; shift 2;;
+      *) die "wait-human: unknown option $1";;
+    esac
+  done
+  [ -n "$sid" ] && [ -n "$pid" ] || die "wait-human needs --session ID and --page N"
+  [ "$sid" = "$SID_SANDBOX_HEADLESS" ] && die "session $sid is headless: there is no window for the user. Reopen the page with 'cdt open --headful <url>'."
+  local rc=0; page_challenged "$sid" "$pid" || rc=$?
+  if [ $rc -eq 1 ]; then echo "clear: $PAGE_TITLE"; return 0; fi
+  if wait_human "$sid" "$pid" "$timeout" "the open page"; then echo "clear: $PAGE_TITLE"; return 0; fi
+  echo "still blocked after $timeout s: $PAGE_TITLE"; return 3
+}
+
+# One step: pick the mode, start or reuse the session, open the URL, and get past verification pages without the
+# user where that is possible (wait, then a visible window), with the user where it is not (notify, wait, resume).
+cmd_open() {
+  local url="" profile=0 headful=0 headless=0 sid_opt="" human=1 timeout=300
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --profile) profile=1; shift;; --headful) headful=1; shift;; --headless) headless=1; shift;;
+      --session) sid_opt="${2:-}"; shift 2;; --no-wait-human) human=0; shift;; --timeout) timeout="${2:-}"; shift 2;;
+      --*) die "open: unknown option $1";; *) url="$1"; shift;;
+    esac
+  done
+  [ -n "$url" ] || die "open needs a URL"
+  local host mode out sid pid note=""
+  [ $((profile + headful + headless)) -le 1 ] || die "open: pick one of --headless, --headful and --profile"
+  host="$(url_host "$url")"
+  # A mode flag wins; otherwise the site's override; otherwise sandbox headless.
+  if [ $profile -eq 1 ]; then mode="profile"
+  elif [ $headful -eq 1 ]; then mode="sandbox-headful"
+  elif [ $headless -eq 1 ]; then mode="sandbox-headless"
+  else
+    mode="$(site_mode "$host")"
+    case "$mode" in
+      "") mode="sandbox-headless";;
+      sandbox-headless|sandbox-headful|profile) note="mode $mode comes from the site override for $(site_key "$host")";;
+      *) die "site override for $(site_key "$host") has an unknown mode '$mode' (SETUP.md P2)";;
+    esac
+  fi
+
+  local flags=()
+  [ "$mode" = "profile" ] && flags+=(--profile)
+  [ "$mode" = "sandbox-headful" ] && flags+=(--headful)
+  [ -n "$sid_opt" ] && flags+=(--session "$sid_opt")
+  out="$("$0" start ${flags[@]+"${flags[@]}"})" || exit 1
+  sid="$(session_of "$out")"; [ -n "$sid" ] || die "could not start a $mode session"
+  # Page limit per site. Not checked in profile mode, where the user's own tabs would be counted.
+  if [ "$mode" != "profile" ]; then
+    local max have key; key="$(site_key "$host")"
+    max="$(site_number "$host" maxConcurrentPages "$DEFAULT_MAX_PAGES")"; have="$(pages_on_site "$sid" "$key")"
+    if [ "$have" -ge "$max" ]; then
+      die "session $sid already has $have page(s) open on $key (limit $max). Reuse one with 'chrome-devtools navigate_page', or close one with 'chrome-devtools close_page'."
+    fi
+  fi
+  pace_wait "$host"
+  [ "$PACED" -gt 0 ] && note="${note:+$note; }paced: waited ${PACED}s before loading"
+  pid="$(open_page "$sid" "$url")"; [ -n "$pid" ] || die "could not open $url in session $sid"
+
+  if ! wait_clear "$sid" "$pid" 30; then
+    if [ "$mode" = "sandbox-headless" ]; then
+      # A check that stalls in headless often passes by itself in a visible window. Nothing on the page is touched.
+      chrome-devtools close_page "$pid" --sessionId="$sid" --rpc-timeout 30s >/dev/null 2>&1 || true
+      out="$("$0" start --headful)" || exit 1
+      sid="$(session_of "$out")"; mode="sandbox-headful"
+      pace_wait "$host"
+      pid="$(open_page "$sid" "$url")"; [ -n "$pid" ] || die "could not open $url in session $sid"
+      if wait_clear "$sid" "$pid" 30; then
+        local key; key="$(site_key "$host")"
+        jq_save --arg d "$key" '.sites[$d] = ((.sites[$d] // {}) + {mode: "sandbox-headful"})'
+        note="verification stalled in headless and passed in a visible window; site override saved: $key -> sandbox-headful"
+      fi
+    fi
+    local rc=0; page_challenged "$sid" "$pid" || rc=$?
+    if [ $rc -ne 1 ]; then
+      if [ $human -eq 1 ] && wait_human "$sid" "$pid" "$timeout" "$host"; then
+        note="${note:+$note; }the user completed a verification check"
+      else
+        echo "session=$sid page=$pid mode=$mode blocked=verification title=$PAGE_TITLE"
+        echo "The check on $host needs a person and was not completed. Don't interact with it; ask the user or use another source."
+        return 3
+      fi
+    fi
+  fi
+  echo "session=$sid page=$pid mode=$mode title=$PAGE_TITLE"
+  [ -n "$note" ] && echo "note: $note"
+  return 0
+}
+
+command -v jq >/dev/null 2>&1 || die "jq is not installed (SETUP.md P1: brew install jq)"
+command -v chrome-devtools >/dev/null 2>&1 || die "chrome-devtools is not installed (SETUP.md P1: npm i -g chrome-devtools-mcp@latest)"
+[ -f "$CONFIG" ] || die "missing $CONFIG (SETUP.md P2)"
+
+case "${1:-}" in
+  start) shift; cmd_start "$@";;
+  stop) shift; cmd_stop "$@";;
+  status) shift; cmd_status;;
+  browsers) shift; cmd_browsers;;
+  profiles) shift; cmd_profiles "$@";;
+  open) shift; cmd_open "$@";;
+  pace) shift; cmd_pace "$@";;
+  sites) shift; cmd_sites;;
+  site) shift; cmd_site "$@";;
+  wait-human) shift; cmd_wait_human "$@";;
+  doctor) shift; cmd_doctor "$@";;
+  probe) shift; cmd_probe "$@";;
+  bind) shift; cmd_bind "$@";;
+  ""|-h|--help|help) usage;;
+  *) die "unknown command '$1' (try: cdt --help)";;
+esac
